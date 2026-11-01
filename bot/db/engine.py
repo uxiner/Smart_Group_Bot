@@ -1433,6 +1433,47 @@ async def _sqlite_ensure_group_message_archive_fts(conn) -> bool:
     return True
 
 
+#: C3 起 ``user_facts`` 新增的列。老库（中间开发版、手工库、被降级过的库）没有
+#: 这些列，而 ``Base.metadata.create_all`` 只建**缺失的表**、绝不给已存在的表补列，
+#: 于是启动后第一条 ``SELECT ... FROM user_facts`` 就直接 ``no such column``。
+#: ``revision`` 用 ``NOT NULL DEFAULT 1``：SQLite 的 ``ADD COLUMN`` 会给旧行填默认值，
+#: 再显式回填 1（不是 NULL、不是时间戳），C3 的 (id, revision, status) CAS 才成立。
+_SQLITE_USER_FACTS_LEGACY_COLUMNS = (
+    ("revision", "revision INTEGER NOT NULL DEFAULT 1"),
+    ("source_thread_id", "source_thread_id BIGINT"),
+    ("corrected_by", "corrected_by BIGINT"),
+    ("corrected_at", "corrected_at DATETIME"),
+)
+
+
+async def _sqlite_migrate_user_facts_legacy_columns(conn) -> bool:
+    """给已存在的 ``user_facts`` 补 C3 新增列，并把旧行的修订号回填为 1。
+
+    幂等：列已存在就不动；回填只看缺失/非正值，**绝不重置已有的 >1 修订号**，
+    也不碰正文、指纹、状态、来源链（``source_*``）与纠错审计表。DDL 失败不吞：
+    直接抛给调用方，让 ``init_db`` 明确失败，而不是返回一个缺列的残库。
+    """
+
+    if not await _sqlite_table_exists(conn, "user_facts"):
+        return False
+    changed = False
+    for column, column_def_sql in _SQLITE_USER_FACTS_LEGACY_COLUMNS:
+        if await _sqlite_ensure_column(conn, "user_facts", column, column_def_sql):
+            changed = True
+    # 中间版本可能把 revision 加成可空列：显式补 1，只补缺失/非正值。
+    result = await conn.execute(
+        text("UPDATE user_facts SET revision = 1 WHERE revision IS NULL OR revision < 1")
+    )
+    backfilled = int(getattr(result, "rowcount", 0) or 0)
+    if backfilled > 0:
+        log.info(
+            "Migrated: backfilled user_facts.revision=1 for %d legacy row(s)",
+            backfilled,
+        )
+        changed = True
+    return changed
+
+
 async def _sqlite_ensure_user_facts_fts(conn) -> bool:
     """Create and maintain the SQLite FTS5 projection for ``user_facts``.
 
@@ -2621,6 +2662,10 @@ async def init_db(
                 await conn.execute(text(archive_index_sql))
             await _sqlite_backfill_group_message_archive(conn)
             await _sqlite_ensure_group_message_archive_fts(conn)
+            # C3：老库的 ``user_facts`` 缺 revision/source_thread_id/corrected_*。
+            # 必须在任何 ORM 读取**之前**补列（``create_all`` 不会给已存在的表补列），
+            # 也必须在 FTS 投影之前，让影子表与触发器面对的是完整源表。
+            await _sqlite_migrate_user_facts_legacy_columns(conn)
             # 第 4 期：长期记忆（``user_facts``）的 FTS5 影子表，建法同上一行。
             await _sqlite_ensure_user_facts_fts(conn)
             await _sqlite_ensure_group_message_archive_embeddings(conn)
