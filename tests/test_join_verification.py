@@ -2995,8 +2995,8 @@ class ModerationChallengeTests(_DbTestCase):
         async with self.session_factory() as session:
             self.assertIsNone(await get_join_verification(session, -100, 1))
 
-    async def test_begin_offers_points_skip_when_the_member_can_afford_it(self) -> None:
-        """默认行为不变：有余分的人仍能花分免除这次质询。"""
+    async def test_reissued_challenge_does_not_charge_or_offer_manual_skip(self) -> None:
+        """Without a fresh violation ID, there must be no new debit."""
 
         settings = _settings(join_verification_enabled=False)
         bot = SimpleNamespace(
@@ -3004,10 +3004,8 @@ class ModerationChallengeTests(_DbTestCase):
             send_message=AsyncMock(return_value=SimpleNamespace(message_id=819)),
         )
 
-        with patch(
-            "bot.services.join_verification.available_points",
-            new=AsyncMock(return_value=100),
-        ):
+        auto_exempt = AsyncMock(return_value=2)
+        with patch("bot.services.join_verification._try_auto_exempt_moderation_challenge", new=auto_exempt):
             async with self.session_factory() as session:
                 started = await begin_moderation_challenge(
                     bot=bot,
@@ -3022,10 +3020,11 @@ class ModerationChallengeTests(_DbTestCase):
                 )
 
         self.assertTrue(started)
+        auto_exempt.assert_not_awaited()
         prompt = bot.send_message.await_args.args[1]
-        self.assertIn("积分", prompt)
+        self.assertNotIn("积分", prompt)
         keyboard = bot.send_message.await_args.kwargs["reply_markup"]
-        self.assertEqual(len(keyboard.inline_keyboard), 3)
+        self.assertEqual(len(keyboard.inline_keyboard), 2)
 
     async def test_begin_withholds_points_skip_for_nsfw_image_challenge(self) -> None:
         """群内色情图片处置不给「花积分免除本次质询」入口（连余额都不查）。"""
@@ -3035,9 +3034,9 @@ class ModerationChallengeTests(_DbTestCase):
             restrict_chat_member=AsyncMock(return_value=True),
             send_message=AsyncMock(return_value=SimpleNamespace(message_id=820)),
         )
-        affordable = AsyncMock(return_value=100)
+        auto_exempt = AsyncMock(return_value=2)
 
-        with patch("bot.services.join_verification.available_points", new=affordable):
+        with patch("bot.services.join_verification._try_auto_exempt_moderation_challenge", new=auto_exempt):
             async with self.session_factory() as session:
                 started = await begin_moderation_challenge(
                     bot=bot,
@@ -3050,10 +3049,11 @@ class ModerationChallengeTests(_DbTestCase):
                     reason="检测到在群内公开发布裸露/色情图片（图片已删除）",
                     rule_action="ban",
                     allow_points_skip=False,
+                    violation_id=123,
                 )
 
         self.assertTrue(started)
-        affordable.assert_not_awaited()
+        auto_exempt.assert_not_awaited()
         prompt = bot.send_message.await_args.args[1]
         self.assertNotIn("积分", prompt)
         self.assertIn("色情", prompt)
