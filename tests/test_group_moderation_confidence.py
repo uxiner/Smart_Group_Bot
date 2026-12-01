@@ -199,6 +199,7 @@ class GroupModerationConfidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(begin.await_args.kwargs["user_id"], 42)
         self.assertEqual(begin.await_args.kwargs["reason"], "语义存在歧义")
         self.assertEqual(begin.await_args.kwargs["rule_action"], "ban")
+        self.assertEqual(begin.await_args.kwargs["violation_id"], 320)
         moderation.record_violation.assert_awaited_once()
         self.assertEqual(moderation.record_violation.await_args.args[4], "challenge")
         self.assertEqual(
@@ -233,18 +234,30 @@ class GroupModerationConfidenceTests(unittest.IsolatedAsyncioTestCase):
                 return_value=SimpleNamespace(id=330, notice_sent_at=None)
             ),
         )
-        begin = AsyncMock(return_value=True)
+        msg = _message()
+
+        async def exempt_after_delete(**_kwargs):
+            msg.delete.assert_awaited_once()
+            moderation.record_violation.return_value.action_taken = "points_exempt"
+            return True
+
+        begin = AsyncMock(side_effect=exempt_after_delete)
+        evidence = AsyncMock()
 
         message = await self._run(
             moderation,
+            message=msg,
             ready=patch("bot.handlers.group.moderation_challenge_ready", return_value=True),
             begin=patch("bot.handlers.group.begin_moderation_challenge", new=begin),
+            evidence=patch("bot.handlers.group._deliver_moderation_evidence", new=evidence),
         )
 
         message.delete.assert_awaited_once()
         begin.assert_awaited_once()
         self.assertEqual(begin.await_args.kwargs["user_id"], 42)
         self.assertEqual(begin.await_args.kwargs["rule_action"], "ban")
+        self.assertEqual(begin.await_args.kwargs["violation_id"], 330)
+        self.assertIn("已自动扣积分免质询", evidence.await_args.kwargs["evidence"].executed)
         moderation.record_violation.assert_awaited_once()
         self.assertEqual(moderation.record_violation.await_args.args[4], "challenge")
 

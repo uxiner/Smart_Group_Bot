@@ -3246,7 +3246,7 @@ async def cmd_points(
         f"可用 <b>{outcome.available_points}</b> 分{spent_line}\n"
         f"连续 {outcome.streak} 天｜共签到 {outcome.total_days} 天\n"
         f"{today_line}\n"
-        f"广告质询时可用 {challenge_skip_cost()} 积分直接免除。"
+        f"符合条件的广告质询会自动扣除 {challenge_skip_cost()} 积分并免除质询；积分不足仍需验证。"
     )
 
     record = freeze_history(snapshot=snapshot, head=head)

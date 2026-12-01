@@ -1235,7 +1235,7 @@ class PointsCommandTests(_DbTestCase):
         self.assertIn("连续 ", body)
         self.assertIn("｜共签到 ", body)
         self.assertIn("今日已签到", body)
-        self.assertIn("广告质询时可用 ", body)
+        self.assertIn("广告质询会自动扣除 ", body)
         # 新增：30 天摘要 + 折叠流水。
         self.assertIn("近 30 天流水", body)
         self.assertIn("<blockquote expandable>", body)

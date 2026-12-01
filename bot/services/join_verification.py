@@ -64,7 +64,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from bot.config import Settings
 from bot.services import policy_runtime
-from bot.db.models import AuthorizedGroup, JoinVerification, UserWarning
+from bot.db.models import AuthorizedGroup, JoinVerification, UserWarning, Violation
 from bot.services.authz import (
     is_group_authorized,
     is_super_admin_user_id,
@@ -95,8 +95,9 @@ from bot.utils.telegram import (
 )
 from bot.utils.timezone import now_shanghai_naive
 from bot.services.checkin import (
+    SPEND_REASON_CHALLENGE,
     challenge_skip_cost,
-    available_points,
+    spend_points,
 )
 
 log = logging.getLogger(__name__)
@@ -4313,6 +4314,46 @@ async def _shield_compensate_moderation_challenge(
         raise
 
 
+async def _try_auto_exempt_moderation_challenge(
+    session: AsyncSession, *, group_id: int, user_id: int, violation_id: int
+) -> int:
+    eligible = (
+        Violation.id == violation_id,
+        Violation.group_id == group_id,
+        Violation.user_id == user_id,
+        Violation.action_taken == "challenge",
+        Violation.notice_sent_at.is_(None),
+        Violation.review_state == "none",
+    )
+    cost = challenge_skip_cost()
+    # Check balance and ownership in the debit statement; commit the disposition
+    # with the debit, before any Telegram call. Redelivery cannot charge again.
+    if not await spend_points(
+        session,
+        group_id=group_id,
+        user_id=user_id,
+        points=cost,
+        reason=SPEND_REASON_CHALLENGE,
+        ref=f"challenge-auto:{violation_id}",
+        extra_guard=select(Violation.id).where(*eligible).exists()
+        & ~select(JoinVerification.id).where(
+            JoinVerification.group_id == group_id, JoinVerification.user_id == user_id
+        ).exists(),
+    ):
+        await session.commit()
+        return 0
+    result = await session.execute(
+        update(Violation).where(*eligible).values(
+            action_taken="points_exempt", notice_sent_at=now_shanghai_naive()
+        )
+    )
+    if result.rowcount != 1:
+        await session.rollback()
+        return 0
+    await session.commit()
+    return cost
+
+
 async def begin_moderation_challenge(
     *,
     bot: Bot,
@@ -4326,16 +4367,16 @@ async def begin_moderation_challenge(
     rule_action: str,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     allow_points_skip: bool = True,
+    violation_id: int = 0,
 ) -> bool:
-    """Mute a sender, issue a provider challenge, and persist its deadline.
+    """Resolve a fresh eligible violation with points, or issue a challenge.
 
     Returns False when the challenge is unavailable or cannot be presented.
     A prompt failure restores permissions so callers can safely fall back to
     the rule's normal high-confidence action without stranding the member.
 
-    ``allow_points_skip=False`` drops the "spend points to skip this challenge"
-    entry from the card (the NSFW image guard must not offer a paid bypass);
-    callers that omit it keep the historical behaviour.
+    Only a fresh violation identified by the caller can be charged. An NSFW
+    challenge or an administrator reissuing a challenge is not eligible.
     """
     if str(rule_action or "").strip().lower() != "ban":
         log.error(
@@ -4365,6 +4406,7 @@ async def begin_moderation_challenge(
             rule_action=rule_action,
             session_factory=session_factory,
             allow_points_skip=allow_points_skip,
+            violation_id=violation_id,
         )
 
 
@@ -4381,6 +4423,7 @@ async def _begin_moderation_challenge_locked(
     rule_action: str,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     allow_points_skip: bool = True,
+    violation_id: int = 0,
 ) -> bool:
     if str(rule_action or "").strip().lower() != "ban":
         return False
@@ -4438,6 +4481,38 @@ async def _begin_moderation_challenge_locked(
                 )
             return True
         return False
+
+    if allow_points_skip and violation_id > 0:
+        cost = await _try_auto_exempt_moderation_challenge(
+            session, group_id=group_id, user_id=user_id, violation_id=violation_id
+        )
+        if cost:
+            log.info(
+                "moderation challenge automatically exempted | group=%s user=%s violation=%s cost=%s",
+                group_id, user_id, violation_id, cost,
+            )
+            try:
+                await bot.send_message(
+                    group_id,
+                    f'<a href="tg://user?id={user_id}">{html.escape(display_name or str(user_id))}</a>'
+                    f" 已自动扣除 {cost} 积分，免除本次质询。",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                log.warning("automatic points exemption notice failed | violation=%s", violation_id)
+            return True
+        # A previous execution may have committed the charge before returning.
+        already_exempt = await session.scalar(
+            select(Violation.id).where(
+                Violation.id == violation_id,
+                Violation.group_id == group_id,
+                Violation.user_id == user_id,
+                Violation.action_taken == "points_exempt",
+            )
+        )
+        await session.commit()
+        if already_exempt is not None:
+            return True
 
     timeout_seconds = max(60, int(settings.moderation.challenge_timeout_seconds))
     deadline = now_shanghai_naive() + timedelta(seconds=timeout_seconds)
@@ -4524,30 +4599,6 @@ async def _begin_moderation_challenge_locked(
                     user_id,
                 )
             return True
-        # 有余分的人可以花分免除这次质询：余额在这里查一次，按钮文案与卡片一致。
-        # allow_points_skip=False 的调用方（群内色情图片处置）不给这条付费通道，
-        # 连余额查询也一并跳过。
-        affordable = 0
-        if allow_points_skip:
-            try:
-                affordable = await available_points(
-                    session, group_id=group_id, user_id=user_id
-                )
-            except Exception:
-                log.warning(
-                    "moderation challenge points lookup failed | group=%s user=%s",
-                    group_id,
-                    user_id,
-                    exc_info=True,
-                )
-                affordable = 0
-        # 一次判定用一份快照：提示里写的价与实际扣的价必须一致。
-        _skip_price = challenge_skip_cost()
-        skip_cost = (
-            _skip_price
-            if allow_points_skip and affordable >= _skip_price
-            else 0
-        )
         sent = await bot.send_message(
             group_id,
             build_moderation_prompt_text(
@@ -4555,12 +4606,9 @@ async def _begin_moderation_challenge_locked(
                 display_name=display_name,
                 reason=reason,
                 timeout_seconds=timeout_seconds,
-                spend_points=skip_cost,
             ),
             parse_mode="HTML",
-            reply_markup=build_group_prompt_keyboard(
-                user_id, appeal=True, spend_points=skip_cost
-            ),
+            reply_markup=build_group_prompt_keyboard(user_id, appeal=True),
         )
         prompt_message_id = int(getattr(sent, "message_id", 0) or 0)
 

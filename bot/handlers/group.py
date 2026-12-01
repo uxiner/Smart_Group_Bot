@@ -396,7 +396,7 @@ async def _refresh_violation_notice_state(
     refresh = getattr(session, "refresh", None)
     if not callable(refresh) or not int(getattr(violation, "id", 0) or 0):
         return
-    await refresh(violation, attribute_names=["notice_sent_at"])
+    await refresh(violation, attribute_names=["notice_sent_at", "action_taken"])
 
 
 async def _send_moderation_notice_once_locked(
@@ -8423,6 +8423,7 @@ async def _punish_quoted_author(
         reason=_verdict_reason(verdict) or "命中群规（引用转载）",
         rule_action="ban",
         session_factory=session_factory,
+        violation_id=int(getattr(violation, "id", 0) or 0) if deleted else 0,
     )
     if challenged:
         violation.notice_sent_at = now_shanghai_naive()
@@ -9820,6 +9821,10 @@ async def on_group_message(
                                         reason=reason,
                                         rule_action=action,
                                         session_factory=session_factory,
+                                        violation_id=(
+                                            int(getattr(challenge_violation, "id", 0) or 0)
+                                            if message_deleted else 0
+                                        ),
                                     )
                                     if challenged:
                                         challenge_violation.notice_sent_at = (
@@ -9837,6 +9842,10 @@ async def on_group_message(
                                             await delete_row(challenge_violation)
                                             await session.commit()
                             if challenged:
+                                points_exempt = (
+                                    getattr(challenge_violation, "action_taken", "")
+                                    == "points_exempt"
+                                )
                                 await _deliver_moderation_evidence(
                                     message=message,
                                     settings=settings,
@@ -9857,13 +9866,14 @@ async def on_group_message(
                                         submitted_text=input_text,
                                         executed=(
                                             "已删消息" if message_deleted else "删消息失败",
-                                            "已禁言并质询",
+                                            "已自动扣积分免质询" if points_exempt else "已禁言并质询",
                                         ),
                                     ),
                                 )
                                 log.info(
-                                    "[%s]【结束】审核质询 | user=%s | confidence=%.2f | 已删=%s | 总耗时=%dms",
+                                    "[%s]【结束】审核%s | user=%s | confidence=%.2f | 已删=%s | 总耗时=%dms",
                                     group_id,
+                                    "自动扣积分免质询" if points_exempt else "质询",
                                     user_id,
                                     verdict.confidence,
                                     message_deleted,

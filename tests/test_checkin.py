@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from bot.db.engine import init_db
-from bot.db.models import MemberCheckin, MemberPointSpend
+from bot.db.models import Group, JoinVerification, MemberCheckin, MemberPointSpend, Violation
 from bot.services.join_verification import begin_moderation_challenge
 from bot.handlers import commands
 from bot.services.checkin import (
@@ -540,7 +540,7 @@ class PointSpendingTests(_DbTestCase):
 
 
 class ModerationCardPointsTests(_DbTestCase):
-    """质询卡是否给出"花分免除"这一行，取决于当事人余额。"""
+    """New moderation events are charged before any mute or challenge card."""
 
     def _bot(self):
         return SimpleNamespace(
@@ -548,7 +548,19 @@ class ModerationCardPointsTests(_DbTestCase):
             send_message=AsyncMock(return_value=SimpleNamespace(message_id=900)),
         )
 
-    async def _begin(self, bot, user_id: int):
+    async def _event(self, user_id: int, points: int) -> int:
+        async with self.session_factory() as session:
+            session.add(Group(id=-100, title="test", settings={}))
+            await session.flush()
+            await record_checkin(session, group_id=-100, user_id=user_id, now=_day(-2))
+            if points >= 2:
+                await record_checkin(session, group_id=-100, user_id=user_id, now=_day(-1))
+            event = Violation(group_id=-100, user_id=user_id, action_taken="challenge")
+            session.add(event)
+            await session.commit()
+            return event.id
+
+    async def _begin(self, bot, user_id: int, violation_id: int, **kwargs):
         async with self.session_factory() as session:
             started = await begin_moderation_challenge(
                 bot=bot,
@@ -560,39 +572,67 @@ class ModerationCardPointsTests(_DbTestCase):
                 bot_username="my_bot",
                 reason="疑似发布广告",
                 rule_action="ban",
+                violation_id=violation_id,
+                **kwargs,
             )
             await session.commit()
         return started
 
-    async def test_one_point_is_not_enough_for_the_skip_row(self) -> None:
-        async with self.session_factory() as session:
-            await record_checkin(session, group_id=-100, user_id=950, now=_day(-1))
-            await session.commit()
+    async def test_insufficient_balance_keeps_original_challenge(self) -> None:
+        violation_id = await self._event(950, 1)
         bot = self._bot()
 
-        self.assertTrue(await self._begin(bot, 950))
+        self.assertTrue(await self._begin(bot, 950, violation_id))
 
+        bot.restrict_chat_member.assert_awaited_once()
         keyboard = bot.send_message.await_args.kwargs["reply_markup"]
         self.assertEqual(len(keyboard.inline_keyboard), 2)
         self.assertEqual(keyboard.inline_keyboard[0][0].callback_data, "jv:p:950")
+        async with self.session_factory() as session:
+            self.assertEqual(await available_points(session, group_id=-100, user_id=950), 1)
+            pending = await session.scalar(select(JoinVerification))
+            self.assertTrue(pending.ban_on_timeout)
 
-    async def test_two_or_more_points_adds_the_skip_row_on_top(self) -> None:
-        for offset in (2, 1):  # +1 +2 = 3 分
-            async with self.session_factory() as session:
-                await record_checkin(session, group_id=-100, user_id=951, now=_day(-offset))
-                await session.commit()
+    async def test_sufficient_balance_auto_charges_once_without_challenge(self) -> None:
+        violation_id = await self._event(951, 3)
         bot = self._bot()
 
-        self.assertTrue(await self._begin(bot, 951))
+        outcomes = await asyncio.gather(*(self._begin(bot, 951, violation_id) for _ in range(3)))
+        self.assertEqual(outcomes, [True, True, True])
+        bot.restrict_chat_member.assert_not_awaited()
+        bot.send_message.assert_awaited_once()
+        self.assertNotIn("reply_markup", bot.send_message.await_args.kwargs)
+        self.assertIn("已自动扣除 2 积分", bot.send_message.await_args.args[1])
+        async with self.session_factory() as session:
+            self.assertEqual(await available_points(session, group_id=-100, user_id=951), 1)
+            self.assertIsNone(await session.scalar(select(JoinVerification)))
+            self.assertEqual((await session.get(Violation, violation_id)).action_taken, "points_exempt")
+            spends = (await session.scalars(select(MemberPointSpend))).all()
+            self.assertEqual([(row.points, row.reason) for row in spends], [(2, SPEND_REASON_CHALLENGE)])
 
+    async def test_excluded_case_never_charges_even_with_enough_points(self) -> None:
+        violation_id = await self._event(952, 3)
+        bot = self._bot()
+        self.assertTrue(await self._begin(bot, 952, violation_id, allow_points_skip=False))
+        bot.restrict_chat_member.assert_awaited_once()
         keyboard = bot.send_message.await_args.kwargs["reply_markup"]
-        self.assertEqual(len(keyboard.inline_keyboard), 3)
-        self.assertIn("消耗 2 积分免除质询", keyboard.inline_keyboard[0][0].text)
-        self.assertEqual(keyboard.inline_keyboard[0][0].callback_data, "jv:s:951")
-        self.assertEqual(keyboard.inline_keyboard[1][0].callback_data, "jv:p:951")
-        self.assertEqual(keyboard.inline_keyboard[2][0].callback_data, "jv:a:951")
-        # 卡片正文也要告诉本人这条权益
-        self.assertIn("消耗 2 积分直接免除", bot.send_message.await_args.args[1])
+        self.assertEqual(len(keyboard.inline_keyboard), 2)
+        async with self.session_factory() as session:
+            self.assertEqual(await available_points(session, group_id=-100, user_id=952), 3)
+
+    async def test_existing_challenge_is_not_bought_out_by_a_new_message(self) -> None:
+        bot = self._bot()
+        first = await self._event(953, 3)
+        self.assertTrue(await self._begin(bot, 953, first, allow_points_skip=False))
+        async with self.session_factory() as session:
+            event = Violation(group_id=-100, user_id=953, action_taken="challenge")
+            session.add(event)
+            await session.commit()
+            second = event.id
+        self.assertTrue(await self._begin(bot, 953, second))
+        bot.send_message.assert_awaited_once()
+        async with self.session_factory() as session:
+            self.assertEqual(await available_points(session, group_id=-100, user_id=953), 3)
 
 
 def _settings(**overrides):
