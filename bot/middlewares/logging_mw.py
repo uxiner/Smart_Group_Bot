@@ -19,6 +19,29 @@ from bot.utils.logging_setup import (
 log = logging.getLogger(__name__)
 
 
+class UpdateLogContextMiddleware(BaseMiddleware):
+    """Bind numeric identifiers even for updates rejected before routing."""
+
+    async def __call__(self, handler, event, data):
+        edit = getattr(event, "edited_message", None)
+        message = edit if edit is not None else getattr(event, "message", None)
+        if not isinstance(message, Message):
+            return await handler(event, data)
+        chat_id, message_id = message.chat.id, message.message_id
+        tokens = set_log_context(
+            req_id=f"{chat_id}:{message_id}",
+            flow_id=LoggingMiddleware._build_flow_id(event.update_id, chat_id, message_id),
+            update_id=event.update_id, chat_id=chat_id,
+            user_id=message.from_user.id if message.from_user else "-",
+        )
+        try:
+            if edit is not None:
+                log.info("received edited message")
+            return await handler(event, data)
+        finally:
+            reset_log_context(tokens)
+
+
 class LoggingMiddleware(BaseMiddleware):
     @staticmethod
     def _build_flow_id(update_id: int, chat_id: int, message_id: int) -> str:

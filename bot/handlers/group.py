@@ -140,6 +140,8 @@ from bot.services.message_templates import card_field, render_summary_notice
 from bot.services.moderation import ModerationService
 from bot.services.moderation_context import build_moderation_context
 from bot.services.moderation import ModerationVerdict
+from bot.services.moderation_metadata import local_metadata_kwargs
+from bot.middlewares.moderation_revision import is_current_message_revision
 from bot.services.notification_pins import unpin_notification_message
 from bot.services.reply_mode import ReplyModeService
 from bot.services.reply_output import ReplyMessageSpec, parse_reply_output
@@ -510,6 +512,10 @@ async def _claim_current_moderation_verdict(
         if current != expected:
             await session.rollback()
             return False
+    # An edit that arrived while taking the writer or checking policy wins.
+    if not is_current_message_revision():
+        await session.rollback()
+        return False
     return True
 
 
@@ -1045,6 +1051,7 @@ async def _screen_bot_sender_message(
         session,
         group_id,
         input_text,
+        **local_metadata_kwargs(message),
         # F-021：别的机器人连发同样会放大审核成本，按同样的 (群, 发送者) 整形。
         sender_id=int(bot_id),
     )
@@ -1057,7 +1064,7 @@ async def _screen_bot_sender_message(
         verdict.reason,
         int((time.perf_counter() - moderation_started) * 1000),
     )
-    if not await _fresh_group_authorized_for_moderation(session, group_id):
+    if not await _fresh_group_authorized_for_moderation(session, group_id) or not is_current_message_revision():
         return
 
     if verdict.conclusive and not await _claim_current_moderation_verdict(
@@ -1888,11 +1895,12 @@ async def _moderation_direct_ban(
             return "retry"
         try:
             await session.commit()
-        except IntegrityError:
-            # A-02：见上面 INSERT 分支的注释。撞车说明并发的另一条路径已经写过
-            # (group_id, user_id) 这一行；这一笔整笔回滚，交给既有重试机制，
-            # 不要让管理员收到「审核操作失败」这种无法定位的报错。
+        except IntegrityError as exc:
             await session.rollback()
+            if previous_warning is not None or str(exc.orig) != (
+                "UNIQUE constraint failed: user_warnings.group_id, user_warnings.user_id"
+            ):
+                raise
             log.warning(
                 "moderation direct ban lost user_warning race | group=%s user=%s "
                 "violation=%s",
@@ -5128,6 +5136,8 @@ async def _apply_nsfw_image_guard(
     source_message_id = _source_message_id(message)
     try:
         async with _moderation_user_lock(group_id, user_id):
+            if not is_current_message_revision():
+                return True
             # ⓪ 先记账（= 占幂等键）。失败绝不放行「跳过删图」：清掉失败事务后
             #    继续走下面的删图/警告/质询，只是没有违规记录可写回。
             violation: Violation | None = None
@@ -9193,7 +9203,7 @@ async def on_group_message(
 ) -> None:
     if not is_group(message):
         return
-    if not await ensure_group_authorized(message, session, settings):
+    if not await ensure_group_authorized(message, session, settings) or not is_current_message_revision():
         return
 
     group_id = message.chat.id
@@ -9278,6 +9288,8 @@ async def on_group_message(
         input_text, bot_vision_text = await _append_image_context(
             message, llm, input_text, msg_type
         )
+        if not is_current_message_revision():
+            return
         if memory is not None and (input_text != text or bot_vision_text):
             await memory.archive_message(
                 group_id,
@@ -9440,6 +9452,8 @@ async def on_group_message(
     else:
         vision_body = vision_text
     reply_context = await _build_reply_context_for_llm(message, llm)
+    if not is_current_message_revision():
+        return
     if reply_context:
         input_text = f"{input_text}\n{reply_context}"
     # Refresh the same archive event after authority/reply/media enrichment so
@@ -9487,7 +9501,7 @@ async def on_group_message(
         group_id=group_id,
         context="sticker_learning",
     )
-    if not await _fresh_group_authorized_for_moderation(session, group_id):
+    if not await _fresh_group_authorized_for_moderation(session, group_id) or not is_current_message_revision():
         return
 
     # 群内 NSFW 图片：删图 → 群内 @警告（2 分钟后自动删）→ 质询。命中即结束本条消息
@@ -9569,6 +9583,7 @@ async def on_group_message(
                 # F-021：按 (群, 成员) 整形送审时刻，避免一个成员连发时瞬间吃掉
                 # 全部审核槽（只推迟，不改判定内容、不跳模型）。
                 sender_id=int(user_id),
+                **local_metadata_kwargs(message),
                 **context_kwargs,
             )
             violated = verdict.violated
@@ -9582,7 +9597,7 @@ async def on_group_message(
                 reason,
                 int((time.perf_counter() - moderation_started) * 1000),
             )
-            if not await _fresh_group_authorized_for_moderation(session, group_id):
+            if not await _fresh_group_authorized_for_moderation(session, group_id) or not is_current_message_revision():
                 return
             # 警示式引用（转发者在反对/提醒）时谁都不处罚：既不删/质询转发者，
             # 也不追溯原作者，消息照常进入后面的正常回复流程。
@@ -10570,6 +10585,7 @@ async def _delete_edited_local_rule_violation(
             group_id,
             text,
             deterministic_only=True,
+            **local_metadata_kwargs(message),
         )
     except Exception:
         log.exception(
@@ -10578,6 +10594,8 @@ async def _delete_edited_local_rule_violation(
             getattr(message, "message_id", 0),
         )
         return False
+    if not is_current_message_revision():
+        return True
     if not verdict.violated:
         return False
 
@@ -10642,7 +10660,7 @@ async def on_group_message_edited(
 
     if not is_group(message):
         return
-    if not await ensure_group_authorized(message, session, settings):
+    if not await ensure_group_authorized(message, session, settings) or not is_current_message_revision():
         return
     text, msg_type = extract_message_text(message)
     if not text:
@@ -10670,6 +10688,8 @@ async def on_group_message_edited(
     sender_is_tg_admin = sender_is_group_identity or await _is_user_admin_cached(
         message
     )
+    if not is_current_message_revision():
+        return
     await memory_holder.get().archive_message(
         message.chat.id,
         "user",

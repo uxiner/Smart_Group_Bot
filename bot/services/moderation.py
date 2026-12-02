@@ -504,6 +504,7 @@ class ModerationService:
         context: str = "",
         deterministic_only: bool = False,
         sender_id: int = 0,
+        local_metadata: tuple[str, ...] = (),
     ) -> ModerationVerdict:
         """Evaluate deterministic rules locally and semantic rules with the LLM.
 
@@ -512,6 +513,7 @@ class ModerationService:
 
         ``context`` 是这条消息之前的群内对话（见 ``bot.services.moderation_context``）。
         本地正则只匹配消息本身，上下文只交给语义规则——否则上下文里的广告词会算到别人头上。
+        ``local_metadata`` contains separate sender-owned fields, never sent to the model.
 
         ``deterministic_only=True`` 只跑本地关键词/正则规则就返回（conclusive=False，
         因为语义规则没跑），用于编辑消息的"只删不罚"检查（F-008）：一次编辑不该
@@ -814,6 +816,32 @@ class ModerationService:
             # Unknown legacy rule types are treated as semantic rules rather
             # than silently ignored.
             llm_rules.append(rule)
+
+        # A match solely in hidden fields must never introduce a warning,
+        # challenge or ban. Existing text/quote matches win before this pass.
+        if local_metadata:
+            candidates = tuple(dict.fromkeys(
+                candidate for value in local_metadata
+                for candidate in _moderation_match_candidates(value) if candidate
+            ))
+            for rule in rules:
+                if rule.action != "delete" or not (pattern := rule.pattern.strip()):
+                    continue
+                rule_type = (rule.rule_type or "keyword").strip().lower()
+                if rule_type == "keyword":
+                    folded = pattern.casefold()
+                    hit = any(folded in value.casefold() for value in candidates)
+                elif rule_type == "regex":
+                    hit = regex_hits(pattern, candidates)
+                else:
+                    continue
+                if hit:
+                    log.info("审核命中消息链接或按钮: group=%s rule_id=%s", group_id, rule.id)
+                    return make_verdict(
+                        violated=True, reason="链接或按钮命中本地删除规则", rule=rule,
+                        conclusive=True, confidence=1.0, match_source=MATCH_SOURCE_OWN,
+                        deterministic=True,
+                    )
 
         if deterministic_only:
             # Nothing below this point may run without a model call: this pass

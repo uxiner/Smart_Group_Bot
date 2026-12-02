@@ -28,8 +28,9 @@ from bot.loader import create_bot, dp
 from bot.middlewares.command_cleanup import ManagementCommandCleanupMiddleware
 from bot.middlewares.db import DbSessionMiddleware
 from bot.middlewares.global_ban import GlobalBanEnforcementMiddleware
-from bot.middlewares.logging_mw import LoggingMiddleware
+from bot.middlewares.logging_mw import LoggingMiddleware, UpdateLogContextMiddleware
 from bot.middlewares.member_roster import MemberRosterMiddleware
+from bot.middlewares.moderation_revision import ModerationRevisionMiddleware
 from bot.middlewares.update_dedup import DurableInboxUpdateDedupMiddleware
 from bot.middlewares.usage_scope import UsageScopeMiddleware
 from bot.middlewares.verification_gate import PendingVerificationGateMiddleware
@@ -813,6 +814,8 @@ _BUDGET_ALERT_BOT: "list[Any]" = [None]
 def _register_update_middlewares(dispatcher: Any, session_factory: Any) -> None:
     """Install middleware on every update observer that needs its services."""
 
+    dispatcher.update.outer_middleware(UpdateLogContextMiddleware())
+    dispatcher.update.outer_middleware(ModerationRevisionMiddleware())
     dispatcher.update.outer_middleware(
         DurableInboxUpdateDedupMiddleware(session_factory)
     )
